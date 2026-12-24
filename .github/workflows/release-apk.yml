@@ -8,6 +8,11 @@ on:
         required: false
         default: ''
         type: string
+      run_id:
+        description: 'Optional existing OpenWrt APK feed run ID to publish without rebuilding'
+        required: false
+        default: ''
+        type: string
   schedule:
     - cron: '30 19 * * *'
   workflow_run:
@@ -26,7 +31,7 @@ env:
 
 jobs:
   check:
-    if: github.event_name != 'workflow_run'
+    if: github.event_name != 'workflow_run' && inputs.run_id == ''
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
@@ -64,7 +69,7 @@ jobs:
 
   build:
     needs: check
-    if: github.event_name != 'workflow_run' && needs.check.outputs.should_build == 'true'
+    if: github.event_name != 'workflow_run' && inputs.run_id == '' && needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -157,24 +162,25 @@ jobs:
          github.event.workflow_run.conclusion == 'success' &&
          github.event.workflow_run.event != 'pull_request' &&
          github.event.workflow_run.head_branch == 'main') ||
-        (github.event_name != 'workflow_run' && needs.build.result == 'success')
+        (github.event_name == 'workflow_dispatch' && inputs.run_id != '') ||
+        (github.event_name != 'workflow_run' && inputs.run_id == '' && needs.build.result == 'success')
       )
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
     steps:
-      - name: Download APKs from OpenWrt APK feed run
-        if: github.event_name == 'workflow_run'
+      - name: Download APKs from existing run
+        if: github.event_name == 'workflow_run' || inputs.run_id != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: qosmate-packages
           path: packages
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ github.event.workflow_run.id || inputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Download APKs from build job
-        if: github.event_name != 'workflow_run'
+        if: github.event_name != 'workflow_run' && inputs.run_id == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: qosmate-packages
