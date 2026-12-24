@@ -1,0 +1,92 @@
+name: Sync Upstream (hudra0/qosmate)
+
+on:
+  schedule:
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream-qosmate
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Fetch upstream and sync main
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/hudra0/qosmate.git
+          git fetch upstream main --tags
+
+          behind=$(git rev-list --count HEAD..upstream/main)
+          echo "Upstream commits ahead of main: $behind"
+          if [[ "$behind" -eq 0 ]]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with hudra0/qosmate:main."
+            exit 0
+          fi
+
+          echo "Incoming upstream commits:"
+          git log --oneline HEAD..upstream/main
+
+          # Prefer fast-forward when possible; otherwise create a clean merge commit without force-pushing.
+          if git merge --ff-only upstream/main || git merge --no-edit upstream/main; then
+            if git push origin main; then
+              echo "updated=true" >> "$GITHUB_OUTPUT"
+              echo "Synced $behind upstream commit(s) into main."
+              exit 0
+            else
+              echo "::error::Merged cleanly, but pushing to origin/main failed (if upstream modified .github/workflows/*, configure a SYNC_PAT secret with workflow scope or push manually)."
+              exit 1
+            fi
+          fi
+
+          echo "::warning::Merge conflict detected while merging hudra0/qosmate:main into main."
+          conflict_files=$(git diff --name-only --diff-filter=U || true)
+          echo "Conflicting files:"
+          echo "$conflict_files"
+          git merge --abort
+
+          sync_branch="upstream-sync/hudra0-main"
+          if git push --force origin "upstream/main:refs/heads/$sync_branch"; then
+            pr_body=$(printf 'Automated upstream sync from `hudra0/qosmate:main` encountered merge conflicts on `main`.\n\nConflicting files:\n```\n%s\n```' "$conflict_files")
+            existing_pr=$(gh pr list --head "$sync_branch" --base main --state open --json number --jq '.[0].number // empty' || true)
+            if [[ -n "$existing_pr" ]]; then
+              gh pr edit "$existing_pr" --body "$pr_body" || true
+            else
+              gh pr create --base main --head "$sync_branch" \
+                --title "chore: merge upstream hudra0/qosmate (conflict resolution needed)" \
+                --body "$pr_body" || echo "::warning::Unable to open PR automatically; resolve locally from branch $sync_branch."
+            fi
+          fi
+
+          echo "::error::Manual conflict resolution required on main."
+          exit 1
+
+      - name: Trigger APK build and rolling release
+        if: steps.sync.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run release-apk.yml --ref main
+          echo "Triggered release-apk.yml on main."

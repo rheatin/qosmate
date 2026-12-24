@@ -1,0 +1,257 @@
+name: Release OpenWrt APKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional PKG_VERSION override (e.g. 1.10.1); empty uses Makefile PKG_VERSION'
+        required: false
+        default: ''
+        type: string
+  schedule:
+    - cron: '30 19 * * *'
+  workflow_run:
+    workflows: ['OpenWrt APK feed']
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-apk-qosmate
+  cancel-in-progress: false
+
+env:
+  SDK_TAG: x86_64-25.12.6@sha256:a17d6436f7add9207513b6edd0370f5a1aeeceeedf3c9080de8909112892f261
+
+jobs:
+  check:
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      qosmate_sha: ${{ steps.resolve.outputs.qosmate_sha }}
+      luci_sha: ${{ steps.resolve.outputs.luci_sha }}
+    steps:
+      - name: Resolve source commits and check if rebuild is needed
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          OWNER: ${{ github.repository_owner }}
+          QOSMATE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          luci_sha=$(gh api "repos/${OWNER}/luci-app-qosmate/commits/main" --jq .sha)
+          echo "qosmate_sha=${QOSMATE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "luci_sha=${luci_sha}" >> "$GITHUB_OUTPUT"
+          echo "qosmate: ${QOSMATE_SHA}"
+          echo "luci-app-qosmate: ${luci_sha}"
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          body=$(gh release view latest --json body --jq .body 2>/dev/null || true)
+          if grep -Fq "qosmate: ${QOSMATE_SHA}" <<< "$body" && grep -Fq "luci-app-qosmate: ${luci_sha}" <<< "$body"; then
+            echo "Rolling latest release already matches both repo heads; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Detected new commit(s) in qosmate or luci-app-qosmate; scheduling build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: github.event_name != 'workflow_run' && needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Test the core package lifecycle
+        run: |
+          if ! command -v busybox >/dev/null; then sudo apt-get install -y busybox; fi
+          sh tests/core-package.sh
+
+      - name: Check out the LuCI app
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ github.repository_owner }}/luci-app-qosmate
+          ref: ${{ needs.check.outputs.luci_sha }}
+          path: luci-app-qosmate
+          persist-credentials: false
+
+      - name: Stage both OpenWrt package recipes
+        env:
+          PKG_VERSION_OVERRIDE: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/feed/qosmate" "$RUNNER_TEMP/feed/luci-app-qosmate" "$RUNNER_TEMP/artifacts"
+          cp -a Makefile etc usr "$RUNNER_TEMP/feed/qosmate/"
+          cp -a luci-app-qosmate/Makefile luci-app-qosmate/LICENSE luci-app-qosmate/htdocs luci-app-qosmate/root \
+            "$RUNNER_TEMP/feed/luci-app-qosmate/"
+          if [[ -n "${PKG_VERSION_OVERRIDE:-}" ]]; then
+            [[ "$PKG_VERSION_OVERRIDE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+              echo "Version override '$PKG_VERSION_OVERRIDE' must be X.Y.Z" >&2
+              exit 1
+            }
+            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${PKG_VERSION_OVERRIDE}/" "$RUNNER_TEMP"/feed/*/Makefile
+          fi
+
+      - name: Check out the OpenWrt SDK build entry point
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: openwrt/gh-action-sdk
+          ref: f5813d30eeef3534b58ac7e79c5d8842b6035434
+          path: sdk-action
+          persist-credentials: false
+
+      - name: Build the two architecture-independent APKs
+        run: |
+          sudo chown -R 1000:1000 "$RUNNER_TEMP/feed" "$RUNNER_TEMP/artifacts"
+          docker run --rm --env NO_DEPS=1 --env FEEDNAME=qosmate_feed \
+            --env 'PACKAGES=qosmate luci-app-qosmate' \
+            --volume "$RUNNER_TEMP/feed:/feed" --volume "$RUNNER_TEMP/artifacts:/artifacts" \
+            --volume "$PWD/sdk-action/entrypoint.sh:/entrypoint.sh:ro" \
+            --entrypoint bash "ghcr.io/openwrt/sdk:$SDK_TAG" /entrypoint.sh
+
+      - name: Verify both APKs and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+          find "$RUNNER_TEMP/artifacts/bin" -type f \
+            \( -name 'qosmate-*.apk' -o -name 'luci-app-qosmate-*.apk' \) \
+            -exec cp -t packages {} +
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --volume "$PWD:/work" --workdir /work --entrypoint bash "ghcr.io/openwrt/sdk:$SDK_TAG" -ec '
+              bash packaging/index-feed.sh --test
+              mkdir core-root luci-root
+              /builder/staging_dir/host/bin/apk extract --allow-untrusted --no-chown \
+                --destination core-root packages/qosmate-*.apk
+              /builder/staging_dir/host/bin/apk extract --allow-untrusted --no-chown \
+                --destination luci-root packages/luci-app-qosmate-*.apk'
+          sh tests/core-sysupgrade.sh core-root
+          python3 tests/luci-package.py luci-root
+          for view in luci-root/www/luci-static/resources/view/qosmate/*.js; do
+            node --check "$view"
+          done
+          (cd packages && sha256sum *.apk > SHA256SUMS)
+          cat packages/SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qosmate-packages
+          path: |
+            packages/*.apk
+            packages/SHA256SUMS
+          if-no-files-found: error
+
+  publish-release:
+    needs: [check, build]
+    if: >-
+      always() && (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event != 'pull_request' &&
+         github.event.workflow_run.head_branch == 'main') ||
+        (github.event_name != 'workflow_run' && needs.build.result == 'success')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download APKs from OpenWrt APK feed run
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: qosmate-packages
+          path: packages
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Download APKs from build job
+        if: github.event_name != 'workflow_run'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: qosmate-packages
+          path: packages
+
+      - name: Publish rolling latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          CHECK_QOSMATE_SHA: ${{ needs.check.outputs.qosmate_sha }}
+          CHECK_LUCI_SHA: ${{ needs.check.outputs.luci_sha }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(packages/*.apk)
+          [[ ${#apks[@]} -eq 2 ]] || { echo "Expected 2 APK files, found ${#apks[@]}" >&2; exit 1; }
+
+          (cd packages && sha256sum *.apk > SHA256SUMS)
+          cat packages/SHA256SUMS
+
+          qosmate_sha="${CHECK_QOSMATE_SHA:-$RUN_HEAD_SHA}"
+          if [[ -z "$qosmate_sha" ]]; then
+            qosmate_sha=$(gh api "repos/${REPO}/commits/main" --jq .sha)
+          fi
+          luci_sha="${CHECK_LUCI_SHA:-}"
+          if [[ -z "$luci_sha" ]]; then
+            luci_sha=$(gh api "repos/${OWNER}/luci-app-qosmate/commits/main" --jq .sha)
+          fi
+
+          qosmate_apk=$(basename packages/qosmate-*.apk)
+          luci_apk=$(basename packages/luci-app-qosmate-*.apk)
+          built_at=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+
+          cat > release-notes.md <<EOF
+          Rolling OpenWrt 25.12 \`noarch\` APK packages built automatically from \`${REPO}\` and \`${OWNER}/luci-app-qosmate\`.
+
+          ### Source Commits
+          - \`qosmate: ${qosmate_sha}\`
+          - \`luci-app-qosmate: ${luci_sha}\`
+          - Built at: \`${built_at}\`
+
+          ### SHA256SUMS
+          \`\`\`
+          $(cat packages/SHA256SUMS)
+          \`\`\`
+
+          ### Direct Router Install / Upgrade (OpenWrt 25.12 \`apk\`)
+          \`\`\`sh
+          BASE="https://github.com/${REPO}/releases/download/latest"
+          wget -O "/tmp/${qosmate_apk}" "\${BASE}/${qosmate_apk}"
+          wget -O "/tmp/${luci_apk}" "\${BASE}/${luci_apk}"
+          apk add --allow-untrusted "/tmp/${qosmate_apk}" "/tmp/${luci_apk}"
+          \`\`\`
+          EOF
+
+          if gh release view latest -R "$REPO" >/dev/null 2>&1; then
+            # Move rolling tag to current qosmate commit without firing release workflow loops (GITHUB_TOKEN).
+            gh api -X PATCH "repos/${REPO}/git/refs/tags/latest" -f sha="$qosmate_sha" -F force=true >/dev/null
+
+            # Prune stale APK assets when filenames/versions change.
+            existing_assets=$(gh release view latest -R "$REPO" --json assets --jq '.assets[].name')
+            while IFS= read -r asset; do
+              [[ -z "$asset" ]] && continue
+              if [[ "$asset" != "$qosmate_apk" && "$asset" != "$luci_apk" && "$asset" != "SHA256SUMS" ]]; then
+                gh release delete-asset latest "$asset" -R "$REPO" --yes || true
+              fi
+            done <<< "$existing_assets"
+
+            gh release upload latest packages/*.apk packages/SHA256SUMS -R "$REPO" --clobber
+            gh release edit latest -R "$REPO" \
+              --title "QoSmate OpenWrt APKs (latest)" \
+              --notes-file release-notes.md
+          else
+            gh release create latest packages/*.apk packages/SHA256SUMS -R "$REPO" \
+              --target "$qosmate_sha" \
+              --title "QoSmate OpenWrt APKs (latest)" \
+              --notes-file release-notes.md
+          fi
